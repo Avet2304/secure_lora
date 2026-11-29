@@ -55,3 +55,8 @@ dkms.conf
 *.dwo
 .DS_Store
 src/firmware/build/
+
+# Secrets and generated files
+aes_key.bin
+__pycache__/
+received_*
