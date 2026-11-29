@@ -123,7 +123,7 @@ uint8_t lora_receive(lora_t *lora, uint8_t *data, uint8_t max_len)
 		i++;
 	}
 	lora_write_reg(lora, REG_IRQ_FLAGS, 0x40);
-	return len;
+	return len <= max_len ? len : 0;
 }
 
 bool lora_check_rx(lora_t *lora)
