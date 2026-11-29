@@ -140,3 +140,8 @@ uint8_t lora_version(lora_t *lora)
 	val = lora_read_reg(lora, REG_VERSION);
 	return val;
 }
+
+void lora_sleep(lora_t *lora)
+{
+	lora_write_reg(lora, REG_OP_MODE, 0x80); // LoRa + Sleep
+}

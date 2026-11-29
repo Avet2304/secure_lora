@@ -1,6 +1,6 @@
 #include "jitter_rng.h"
 #include "stm32f0xx.h"
-#include "../../Core/Inc/aes.h"     /* aes128_encrypt_block (conditioner) */
+#include "aes.h"     /* aes128_encrypt_block (conditioner) */
 
 /*
  * jitter_rng.c: two-oscillator timing-jitter entropy source, STM32F042

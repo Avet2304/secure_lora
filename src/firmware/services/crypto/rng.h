@@ -27,6 +27,13 @@ int  rng_init(void);
 int  rng_reseed(void);
 
 /*
+ * rng_reseed_with – reseed with 32 fresh jitter bytes XOR additional input
+ * (len <= 32, zero padded). The session layer passes the PSK here, so the DRBG
+ * state of every key exchange depends on the PSK as well as on the jitter source.
+ */
+int  rng_reseed_with(const uint8_t *extra, uint8_t len);
+
+/*
  * rng_bytes – produce len cryptographically secure pseudo-random bytes.
  * Lazy-initializes on first call if not already initialized.
  * Provides backtracking resistance (forward secrecy) via drbg_update(0).

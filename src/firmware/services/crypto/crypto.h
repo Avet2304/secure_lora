@@ -20,6 +20,14 @@
 #define CRYPTO_MAX_DATA_LEN         MAX_MESSAGE_CIPHERTEXT_SIZE
 #define CRYPTO_REPLAY_WINDOW_SIZE   64u
 
+/*
+ * Re-key policy: one key protects at most 2^16 sent messages (counters 1..65536).
+ * crypto_seal refuses the next one with CRYPTO_ERR_REKEY until a new key is set.
+ * The warning point lets the host start a re-key before the hard stop.
+ */
+#define CRYPTO_REKEY_LIMIT          65536UL
+#define CRYPTO_REKEY_WARN           (CRYPTO_REKEY_LIMIT - 256UL)
+
 /* Protocol roles */
 #define CRYPTO_ROLE_INITIATOR       0x01u
 #define CRYPTO_ROLE_RESPONDER       0x02u
@@ -34,12 +42,13 @@ typedef enum crypto_status_e
 	CRYPTO_ERR_REPLAY,
 	CRYPTO_ERR_REFLECTION,
 	CRYPTO_ERR_AUTH,
+	CRYPTO_ERR_REKEY,
 } crypto_status_t;
 
 /*
  * Lifecycle & configuration
  */
-void crypto_init(uint8_t my_id, uint8_t my_role);
+void crypto_init(void);
 crypto_status_t crypto_set_key(const uint8_t key[CRYPTO_KEY_SIZE], uint8_t my_role);
 void crypto_fault(void);
 void crypto_zeroize(void);
@@ -50,8 +59,11 @@ uint32_t crypto_get_tx_counter(void);
 /*
  * Data packet seal (encrypt + authenticate)
  *
+ * The id must be our own id, which is our role (set by crypto_set_key);
+ * any other id returns CRYPTO_ERR_PARAM.
  * Builds nonce via aes_gcm_build_iv(my_role, current_counter, iv).
  * Builds AAD: type || id || counter(4 bytes BE) || len.
+ * Returns CRYPTO_ERR_REKEY once CRYPTO_REKEY_LIMIT messages were sealed under the key.
  * Refuses if current counter reaches 0xFFFFFFFF.
  * Increments counter on success.
  */
@@ -90,9 +102,9 @@ crypto_status_t crypto_open(
 
 /*
  * Direct packet helpers for packet_message_t
+ * crypto_seal_message fills the packet id with our own id (our role).
  */
 crypto_status_t crypto_seal_message(
-	uint8_t id,
 	const uint8_t *plaintext,
 	uint8_t plaintext_len,
 	packet_message_t *msg_out

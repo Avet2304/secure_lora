@@ -8,6 +8,11 @@
  *     type || id || counter (4 bytes, big-endian) || len      = 7 bytes
  * Nonce: aes_gcm_build_iv(role, counter). The two nodes use different roles
  * (initiator / responder), so their nonces never collide under one key.
+ *
+ * Id: both boards run the same firmware, so a compile-time id would be the same
+ * on both and every packet from the peer would look like our own (reflection).
+ * The id in a packet is therefore the sender's role (1 initiator, 2 responder),
+ * which the key exchange hands out and which always differs between the two.
  */
 
 /* ---- compile-time checks: a header change must not silently break the logic ---- */
@@ -65,13 +70,12 @@ static void build_data_aad(uint8_t type, uint8_t id, uint32_t counter, uint8_t l
 /* ------------------------------------------------------------------ */
 
 /* Call from INIT only: this is the one place that clears the FAULT latch. */
-void crypto_init(uint8_t my_id, uint8_t my_role)
+void crypto_init(void)
 {
 	s_fault     = 0u;
-	s_my_id     = my_id;
-	s_my_role   = my_role;
-	s_peer_role = (my_role == CRYPTO_ROLE_INITIATOR) ? CRYPTO_ROLE_RESPONDER
-	                                                 : CRYPTO_ROLE_INITIATOR;
+	s_my_id     = CRYPTO_ROLE_INITIATOR;
+	s_my_role   = CRYPTO_ROLE_INITIATOR;
+	s_peer_role = CRYPTO_ROLE_RESPONDER;
 	crypto_zeroize();
 }
 
@@ -80,6 +84,7 @@ void crypto_init(uint8_t my_id, uint8_t my_role)
  * The role comes from the key exchange ("lower public key is initiator"),
  * and the peer role is derived from it, so both nodes can never end up with
  * the same role (which would repeat nonces under one key).
+ * Our packet id is set to the role too, so the two nodes also never share an id.
  * The counters and the replay window restart with every new key.
  */
 crypto_status_t crypto_set_key(const uint8_t key[CRYPTO_KEY_SIZE], uint8_t my_role)
@@ -94,6 +99,7 @@ crypto_status_t crypto_set_key(const uint8_t key[CRYPTO_KEY_SIZE], uint8_t my_ro
 		return CRYPTO_ERR_PARAM;
 
 	s_my_role   = my_role;
+	s_my_id     = my_role;
 	s_peer_role = (my_role == CRYPTO_ROLE_INITIATOR) ? CRYPTO_ROLE_RESPONDER
 	                                                 : CRYPTO_ROLE_INITIATOR;
 
@@ -170,6 +176,10 @@ crypto_status_t crypto_seal(
 	if (s_key_valid == 0u)
 		return CRYPTO_ERR_NOT_INITIALIZED;
 
+	/* The id in the header must be our own id (= our role), or the peer's reflection check breaks */
+	if (id != s_my_id)
+		return CRYPTO_ERR_PARAM;
+
 	if (counter_out == 0 || tag_out == 0)
 		return CRYPTO_ERR_PARAM;
 
@@ -178,6 +188,10 @@ crypto_status_t crypto_seal(
 
 	if (plaintext_len > CRYPTO_MAX_DATA_LEN)
 		return CRYPTO_ERR_PARAM;
+
+	/* Key usage limit: after 2^16 messages the key must be replaced */
+	if (s_tx_counter > CRYPTO_REKEY_LIMIT)
+		return CRYPTO_ERR_REKEY;
 
 	/* Refuse at max counter: repeating a counter in GCM destroys confidentiality and authenticity */
 	if (s_tx_counter == 0xFFFFFFFFu)
@@ -310,7 +324,6 @@ crypto_status_t crypto_open(
 /* ------------------------------------------------------------------ */
 
 crypto_status_t crypto_seal_message(
-	uint8_t id,
 	const uint8_t *plaintext,
 	uint8_t plaintext_len,
 	packet_message_t *msg_out
@@ -323,7 +336,7 @@ crypto_status_t crypto_seal_message(
 
 	st = crypto_seal(
 		(uint8_t)PACKET_TYPE_MESSAGE,
-		id,
+		s_my_id,
 		plaintext,
 		plaintext_len,
 		&msg_out->counter,
@@ -334,7 +347,7 @@ crypto_status_t crypto_seal_message(
 	/* fill the header only on success, so a failed seal leaves no half-built packet */
 	if (st == CRYPTO_OK)
 	{
-		msg_out->id = id;
+		msg_out->id = s_my_id;
 		msg_out->ciphertext_length = plaintext_len;
 	}
 	return st;

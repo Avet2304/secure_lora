@@ -1,5 +1,5 @@
 #include "aes_gcm.h"
-#include "../../Core/Inc/aes.h"
+#include "aes.h"
 
 static void gf128_shift(uint8_t a[16]) {
   uint8_t carry = 0;

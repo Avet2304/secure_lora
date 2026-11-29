@@ -1,6 +1,6 @@
 #include "rng.h"
 #include "jitter_rng.h"
-#include "../../Core/Inc/aes.h"   /* aes128_encrypt_block(key, in, out) */
+#include "aes.h"   /* aes128_encrypt_block(key, in, out) */
 
 /*
  * rng.c: AES-128 CTR_DRBG (NIST SP 800-90A Rev.1, no derivation function)
@@ -100,14 +100,20 @@ int rng_init(void)
     return RNG_OK;
 }
 
-int rng_reseed(void)
+int rng_reseed_with(const uint8_t *extra, uint8_t len)
 {
     uint8_t seed[RNG_SEEDLEN];
 
+    if (len > RNG_SEEDLEN || (len > 0u && extra == 0))
+        return RNG_ERR_PARAM;
     if (s_fault != 0u)
         return RNG_ERR_FAULT;
     if (s_inst == 0u)
-        return rng_init();
+    {
+        int r = rng_init();
+        if (r != RNG_OK)
+            return r;
+    }
 
     if (jitter_rng_fill(seed, RNG_SEEDLEN) != JITTER_OK)
     {
@@ -116,10 +122,19 @@ int rng_reseed(void)
         return RNG_ERR_SOURCE;
     }
 
-    drbg_update(seed);                           /* seed_material = entropy_input */
+    /* 90A 10.2.1.4.1: seed_material = entropy_input XOR additional_input (zero padded) */
+    for (uint8_t i = 0u; i < len; i++)
+        seed[i] ^= extra[i];
+
+    drbg_update(seed);
     wipe(seed, RNG_SEEDLEN);
     s_reseed_ctr = 1u;
     return RNG_OK;
+}
+
+int rng_reseed(void)
+{
+    return rng_reseed_with(0, 0u);
 }
 
 int rng_bytes(uint8_t *out, uint16_t len)

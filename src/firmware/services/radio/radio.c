@@ -31,16 +31,48 @@ static uint8_t rx_buffer_len = 0;
 static uint8_t tx_buffer[TX_BUFFER_SIZE];
 static uint8_t tx_buffer_len = 0;
 
+#define PUBKEY_FRAME_LENGTH 33
+#define CONFIRM_FRAME_LENGTH 17
+#define MESSAGE_FRAME_OVERHEAD 23
+#define LORA_VERSION_EXPECTED 0x12
+
+static uint8_t radio_ok_flag = 0;
+
 static packet_t tx_queue[TX_QUEUE_SIZE];
 static uint8_t tx_queue_head = 0;
 static uint8_t tx_queue_tail = 0;
 static uint8_t tx_queue_count = 0;
 
+static void radio_queues_clear(void)
+{
+	rx_queue_head = 0;
+	rx_queue_tail = 0;
+	rx_queue_count = 0;
+	rx_buffer_len = 0;
+	tx_queue_head = 0;
+	tx_queue_tail = 0;
+	tx_queue_count = 0;
+	tx_buffer_len = 0;
+}
+
 void radio_init(void)
 {
+	radio_queues_clear();
 	lora_init(&lora);
 	parser_init(get_time_ms);
 	lora_setup_rx(&lora);
+	radio_ok_flag = (lora_version(&lora) == LORA_VERSION_EXPECTED) ? 1 : 0;
+}
+
+uint8_t radio_ok(void)
+{
+	return radio_ok_flag;
+}
+
+void radio_off(void)
+{
+	radio_queues_clear();
+	lora_sleep(&lora);
 }
 
 static packet_status_t encode_packet(packet_t *packet, frame_t *frame)
@@ -48,7 +80,10 @@ static packet_status_t encode_packet(packet_t *packet, frame_t *frame)
 	switch (packet->type)
 	{
 	case PACKET_TYPE_MESSAGE:
-		frame->length = 23 + packet->message.ciphertext_length;
+		if (packet->message.ciphertext_length == 0 ||
+			packet->message.ciphertext_length > MAX_MESSAGE_CIPHERTEXT_SIZE)
+			return PACKET_ERROR;
+		frame->length = MESSAGE_FRAME_OVERHEAD + packet->message.ciphertext_length;
 		frame->data[0] = (uint8_t) PACKET_TYPE_MESSAGE;
 		frame->data[1] = packet->message.id;
 		frame->data[2] = (uint8_t) (packet->message.counter >> 24) & 0xFF;
@@ -66,7 +101,22 @@ static packet_status_t encode_packet(packet_t *packet, frame_t *frame)
 				packet->message.tag[i];
 		}		
 		break;
-	// Other packets go here
+	case PACKET_TYPE_PUBKEY:
+		frame->length = PUBKEY_FRAME_LENGTH;
+		frame->data[0] = (uint8_t) PACKET_TYPE_PUBKEY;
+		for (uint8_t i = 0;i < 32;i++)
+		{
+			frame->data[1 + i] = packet->pubkey.key[i];
+		}
+		break;
+	case PACKET_TYPE_CONFIRM:
+		frame->length = CONFIRM_FRAME_LENGTH;
+		frame->data[0] = (uint8_t) PACKET_TYPE_CONFIRM;
+		for (uint8_t i = 0;i < 16;i++)
+		{
+			frame->data[1 + i] = packet->confirm.tag[i];
+		}
+		break;
 	default:
 		return PACKET_ERROR;
 	}
@@ -81,7 +131,7 @@ static packet_status_t parse_frame(frame_t *frame, packet_t *packet)
 	{
 	case PACKET_TYPE_MESSAGE:
 		packet->type = PACKET_TYPE_MESSAGE;
-		if (frame->length < 23)
+		if (frame->length < MESSAGE_FRAME_OVERHEAD)
 			return PACKET_ERROR;
 		packet->message.id = frame->data[1];
 		packet->message.counter = (uint32_t) frame->data[2] << 24;
@@ -89,8 +139,10 @@ static packet_status_t parse_frame(frame_t *frame, packet_t *packet)
 		packet->message.counter |= (uint32_t) frame->data[4] << 8;
 		packet->message.counter |= (uint32_t) frame->data[5];
 		packet->message.ciphertext_length = frame->data[6];
-		// if (frame->length != 23 + packet->message.ciphertext_length)
-		// 	return PACKET_ERROR; // Wrong packet length
+		if (packet->message.ciphertext_length == 0 ||
+			packet->message.ciphertext_length > MAX_MESSAGE_CIPHERTEXT_SIZE ||
+			frame->length != MESSAGE_FRAME_OVERHEAD + packet->message.ciphertext_length)
+			return PACKET_ERROR;
 		for (uint8_t i = 0;i < packet->message.ciphertext_length;i++)
 		{
 			packet->message.ciphertext[i] = frame->data[7 + i];
@@ -101,7 +153,24 @@ static packet_status_t parse_frame(frame_t *frame, packet_t *packet)
 				frame->data[7 + packet->message.ciphertext_length + i];
 		}
 		break;
-	// Other packets go here
+	case PACKET_TYPE_PUBKEY:
+		packet->type = PACKET_TYPE_PUBKEY;
+		if (frame->length != PUBKEY_FRAME_LENGTH)
+			return PACKET_ERROR;
+		for (uint8_t i = 0;i < 32;i++)
+		{
+			packet->pubkey.key[i] = frame->data[1 + i];
+		}
+		break;
+	case PACKET_TYPE_CONFIRM:
+		packet->type = PACKET_TYPE_CONFIRM;
+		if (frame->length != CONFIRM_FRAME_LENGTH)
+			return PACKET_ERROR;
+		for (uint8_t i = 0;i < 16;i++)
+		{
+			packet->confirm.tag[i] = frame->data[1 + i];
+		}
+		break;
 	default:
 		return PACKET_ERROR;
 	}
@@ -142,13 +211,48 @@ static void radio_parse_data(uint8_t *data, uint8_t length)
 	}
 }
 
-void radio_queue_packet(packet_t *packet)
+static int radio_queue_checked(packet_t *packet)
 {
 	if (tx_queue_count == TX_QUEUE_SIZE)
-		return;
+		return -1;
 	tx_queue[tx_queue_tail] = *packet; // Improve this some time
 	tx_queue_tail = (tx_queue_tail + 1) % TX_QUEUE_SIZE;
 	tx_queue_count++;
+	return 0;
+}
+
+int radio_queue_packet(packet_t *packet)
+{
+	return radio_queue_checked(packet);
+}
+
+bool radio_tx_full(void)
+{
+	return tx_queue_count == TX_QUEUE_SIZE;
+}
+
+int radio_send_pubkey(const uint8_t pub[32])
+{
+	packet_t packet;
+
+	packet.type = PACKET_TYPE_PUBKEY;
+	for (uint8_t i = 0;i < 32;i++)
+	{
+		packet.pubkey.key[i] = pub[i];
+	}
+	return radio_queue_checked(&packet);
+}
+
+int radio_send_confirm(const uint8_t tag[16])
+{
+	packet_t packet;
+
+	packet.type = PACKET_TYPE_CONFIRM;
+	for (uint8_t i = 0;i < 16;i++)
+	{
+		packet.confirm.tag[i] = tag[i];
+	}
+	return radio_queue_checked(&packet);
 }
 
 void radio_transmit_queue(void)

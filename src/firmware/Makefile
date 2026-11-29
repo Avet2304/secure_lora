@@ -22,7 +22,7 @@ TARGET = secure_lora
 # debug build?
 DEBUG = 1
 # optimization
-OPT = -Og
+OPT = -Os
 
 
 #######################################
@@ -39,6 +39,7 @@ C_SOURCES =  \
 Core/Src/main.c \
 Core/Src/app.c \
 services/serial/serial.c \
+services/session/session.c \
 services/radio/radio.c \
 services/radio/radio_link.c \
 services/crypto/crc.c \
@@ -49,7 +50,7 @@ services/crypto/rng.c \
 services/crypto/crypto.c \
 services/crypto/x25519.c \
 services/crypto/kdf.c \
-Core/Src/aes.c \
+services/crypto/aes.c \
 Drivers/lora_driver/lora.c \
 Drivers/timing/timing.c \
 Drivers/led/led.c \
@@ -149,6 +150,7 @@ C_INCLUDES =  \
 -IUSB_DEVICE/Target \
 -ICore/Inc \
 -Iservices/radio \
+-Iservices/session \
 -Iservices/serial \
 -Iservices/crypto \
 -IDrivers/lora_driver \

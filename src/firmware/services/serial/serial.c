@@ -8,6 +8,10 @@
 #define SERIAL_SYNC_BYTE 0x24
 #define SERIAL_PARSER_TIMEOUT_MS 100
 #define RX_BUFFER_SIZE 128
+#define SERIAL_TX_FRAME_SIZE (MAX_MESSAGE_SIZE + 4)
+#define SERIAL_TX_WAIT_MS 50
+
+extern USBD_HandleTypeDef hUsbDeviceFS;
 
 
 #define RX_QUEUE_SIZE 3
@@ -22,9 +26,7 @@ typedef enum serial_parser_state_e
 {
 	SERIAL_PARSER_WAIT_SYNC = 0x00u,
 	SERIAL_PARSER_READ_TYPE,
-	SERIAL_PARSER_READ_MESSAGE,
-	SERIAL_PARSER_READ_PARAM_NAME,
-	SERIAL_PARSER_READ_PARAM,
+	SERIAL_PARSER_READ_BODY,
 	SERIAL_PARSER_READ_CRC1,
 	SERIAL_PARSER_READ_CRC2,
 } serial_parser_state_t;
@@ -35,6 +37,7 @@ typedef struct serial_parser_s
 	uint16_t calculated_crc;
 	uint16_t received_crc;
 	uint8_t received_length;
+	uint8_t body_length;
 	serial_parser_state_t state;
 
 	uint32_t (*get_time_ms)(void);
@@ -48,11 +51,11 @@ typedef enum serial_parser_response_e
 	SERIAL_PARSER_CRC_ERROR,
 } serial_parser_response_t;
 
-typedef enum serial_command_e
+static void wipe_bytes(volatile uint8_t *p, uint16_t n)
 {
-	SERIAL_COMMAND_KEY_EXCHANGE	= 0x00,
-	// Other commands go here
-} serial_command_t;
+	while (n--)
+		*p++ = 0u;
+}
 
 serial_parser_t parser = {0};
 static serial_packet_t parsed_packet = {0};
@@ -82,50 +85,46 @@ serial_parser_response_t serial_parse_byte(uint8_t byte)
 			parser.received_crc = 0;
 			parser.calculated_crc = crc16_ccitt_init();
 			parser.received_length = 0;
+			wipe_bytes((volatile uint8_t *) &parsed_packet, (uint16_t) sizeof(parsed_packet));
 		}
 		break;
 	case SERIAL_PARSER_READ_TYPE:
 		parser.calculated_crc = crc16_ccitt_update(byte, parser.calculated_crc);
 		if ((byte & 0x80) != 0)
 		{
-			// Packet is a message
-			parser.state = SERIAL_PARSER_READ_MESSAGE;
 			parsed_packet.type = SERIAL_PACKET_TYPE_MESSAGE;
 			parsed_packet.message.length = byte & 0x7F;
-			if (parsed_packet.message.length == 0) // Invalid length
+			parser.body_length = parsed_packet.message.length;
+			if (parser.body_length == 0 || parser.body_length > MAX_MESSAGE_SIZE)
+			{
 				parser.state = SERIAL_PARSER_WAIT_SYNC;
+				return SERIAL_PARSER_LENGTH_ERROR;
+			}
 		}
 		else
 		{
-		/*
-			switch (byte)
-			{
-			case SERIAL_COMMAND_KEY_EXCHANGE:
-				parser.state = SERIAL_PARSER_READ_CRC1; 
-				break;
-			default:
-				// Unknown command
-				parser.state = SERIAL_PARSER_WAIT_SYNC;
-				break;
-			}
-		*/
-			parser.state = SERIAL_PARSER_WAIT_SYNC; // Remove this and implement normal command parser later
+			parsed_packet.type = SERIAL_PACKET_TYPE_COMMAND;
+			parsed_packet.command.id = byte;
+			if (byte == SERIAL_COMMAND_KEYEX || byte == SERIAL_COMMAND_REKEY)
+				parser.body_length = SERIAL_PSK_SIZE;
+			else
+				parser.body_length = 0;
 		}
+		if (parser.body_length == 0)
+			parser.state = SERIAL_PARSER_READ_CRC1;
+		else
+			parser.state = SERIAL_PARSER_READ_BODY;
 		break;
-	case SERIAL_PARSER_READ_MESSAGE:
+	case SERIAL_PARSER_READ_BODY:
 		parser.calculated_crc = crc16_ccitt_update(byte, parser.calculated_crc);
-		parsed_packet.message.data[parser.received_length] = byte;
+		if (parsed_packet.type == SERIAL_PACKET_TYPE_MESSAGE)
+			parsed_packet.message.data[parser.received_length] = byte;
+		else
+			parsed_packet.command.psk[parser.received_length] = byte;
 		parser.received_length += 1;
-		if (parser.received_length == parsed_packet.message.length)
+		if (parser.received_length == parser.body_length)
 			parser.state = SERIAL_PARSER_READ_CRC1;
 		break;
-	/*
-	case SERIAL_PARSER_READ_PARAM_NAME:
-		
-		break;
-	case SERIAL_PARSER_READ_PARAM:
-		break;
-	*/
 	case SERIAL_PARSER_READ_CRC1:
 		parser.received_crc = (uint16_t) byte;
 		parser.state = SERIAL_PARSER_READ_CRC2;
@@ -161,12 +160,18 @@ void serial_init(void)
 void serial_receive_callback(uint8_t *data, uint8_t len)
 {
 	if (rx_buffer_len != 0)
+	{
+		wipe_bytes(data, len);
 		return; // Drops the packet, change later, maybe implement queue
+	}
+	if (len > RX_BUFFER_SIZE)
+		len = RX_BUFFER_SIZE;
 	for (uint8_t i = 0;i < len;i++)
 	{
 		rx_buffer[i] = data[i];
 	}
 	rx_buffer_len = len;
+	wipe_bytes(data, len);
 }
 
 void serial_process_buffer(void)
@@ -177,13 +182,16 @@ void serial_process_buffer(void)
 	{
 		if (serial_parse_byte(rx_buffer[i]) == SERIAL_PARSER_FRAME_READY)
 		{
-			if (rx_queue_count == RX_QUEUE_SIZE)
-				continue;
-			rx_queue[rx_queue_tail] = parsed_packet;
-			rx_queue_tail = (rx_queue_tail + 1) % RX_QUEUE_SIZE;
-			rx_queue_count++;
+			if (rx_queue_count != RX_QUEUE_SIZE)
+			{
+				rx_queue[rx_queue_tail] = parsed_packet;
+				rx_queue_tail = (rx_queue_tail + 1) % RX_QUEUE_SIZE;
+				rx_queue_count++;
+			}
+			wipe_bytes((volatile uint8_t *) &parsed_packet, (uint16_t) sizeof(parsed_packet));
 		}
 	}
+	wipe_bytes(rx_buffer, rx_buffer_len);
 	rx_buffer_len = 0; // Fix this later with queues
 }
 
@@ -198,6 +206,7 @@ void serial_rx_queue_pop(void)
 {
 	if (rx_queue_count == 0)
 		return;
+	wipe_bytes((volatile uint8_t *) &rx_queue[rx_queue_head], (uint16_t) sizeof(serial_packet_t));
 	rx_queue_head = (rx_queue_head + 1) % RX_QUEUE_SIZE;
 	rx_queue_count--;
 }
@@ -238,6 +247,69 @@ void serial_process_packet(void)
 void serial_transmit(uint8_t *data, uint8_t len)
 {
 	CDC_Transmit_FS(data, len);
+}
+
+static uint8_t tx_frame[SERIAL_TX_FRAME_SIZE];
+
+static bool usb_tx_busy(void)
+{
+	USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef *) hUsbDeviceFS.pClassData;
+
+	if (hcdc == NULL)
+		return true;
+	return hcdc->TxState != 0;
+}
+
+static int serial_send_frame(uint8_t type, const uint8_t *body, uint8_t len)
+{
+	uint32_t start = get_time_ms();
+	uint16_t crc;
+	uint8_t n = 0;
+
+	if (len > MAX_MESSAGE_SIZE)
+		return -1;
+	while (usb_tx_busy())
+	{
+		if ((get_time_ms() - start) > SERIAL_TX_WAIT_MS)
+			return -1;
+	}
+
+	tx_frame[n++] = SERIAL_SYNC_BYTE;
+	tx_frame[n++] = type;
+	crc = crc16_ccitt_update(type, crc16_ccitt_init());
+	for (uint8_t i = 0;i < len;i++)
+	{
+		tx_frame[n++] = body[i];
+		crc = crc16_ccitt_update(body[i], crc);
+	}
+	tx_frame[n++] = (uint8_t) (crc & 0xFF);
+	tx_frame[n++] = (uint8_t) (crc >> 8);
+
+	if (CDC_Transmit_FS(tx_frame, n) != USBD_OK)
+		return -1;
+	return 0;
+}
+
+int serial_send_message(const uint8_t *data, uint8_t len)
+{
+	if (len == 0 || len > MAX_MESSAGE_SIZE)
+		return -1;
+	return serial_send_frame((uint8_t) (0x80u | len), data, len);
+}
+
+int serial_send_reply(uint8_t type, uint8_t value)
+{
+	return serial_send_frame(type, &value, 1);
+}
+
+int serial_send_error(uint8_t error)
+{
+	return serial_send_frame(SERIAL_REPLY_ERROR, &error, 1);
+}
+
+int serial_send_event(uint8_t event)
+{
+	return serial_send_frame(SERIAL_REPLY_EVENT, &event, 1);
 }
 
 bool serial_rx_ready(void)
