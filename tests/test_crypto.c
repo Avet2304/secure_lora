@@ -5,6 +5,8 @@
 #include "jitter_rng.h"
 #include "kdf.h"
 #include "rng.h"
+#include "session.h"
+#include "timing.h"
 #include "x25519.h"
 
 #include <stdio.h>
@@ -123,39 +125,151 @@ static void test_gcm(const struct gcm_vector *vector, size_t number)
     printf("PASS AES-GCM case %zu (%zu single-bit changes rejected)\n", number, mutations);
 }
 
-static void test_packet_header(void)
+static const uint8_t packet_key[CRYPTO_KEY_SIZE] = {0x58};
+static const uint8_t packet_message[32] = "0123456789ABCDEFGHIJKLMNOPQRSTU";
+
+static void use_packet_key(uint8_t role)
 {
-    const uint8_t key[16] = {0x58};
-    const uint8_t message[] = "LoRa test";
-    const uint8_t type = PACKET_TYPE_MESSAGE;
-    const uint8_t sender_id = 0x51;
-    const uint8_t receiver_id = 0x82;
-    uint8_t cipher[CRYPTO_MAX_DATA_LEN] = {0};
-    uint8_t tag[CRYPTO_MESSAGE_TAG_SIZE], output[CRYPTO_MAX_DATA_LEN], output_len;
-    uint32_t counter;
+    crypto_init();
+    CHECK(crypto_set_key(packet_key, role) == CRYPTO_OK);
+}
 
-    crypto_init(sender_id, CRYPTO_ROLE_INITIATOR);
-    CHECK(crypto_set_key(key, CRYPTO_ROLE_INITIATOR) == CRYPTO_OK);
-    CHECK(crypto_seal(type, sender_id, message, sizeof message, &counter, cipher, tag) == CRYPTO_OK);
-    CHECK(counter == 1);
-
-    crypto_init(receiver_id, CRYPTO_ROLE_RESPONDER);
-    CHECK(crypto_set_key(key, CRYPTO_ROLE_RESPONDER) == CRYPTO_OK);
-    uint8_t header[CRYPTO_AAD_DATA_LEN] = {type, sender_id, 0, 0, 0, 1, sizeof message};
-    for (size_t bit = 0; bit < sizeof header * 8; ++bit) {
-        flip_bit(header, bit);
-        uint32_t changed_counter = ((uint32_t)header[2] << 24)
-                                 | ((uint32_t)header[3] << 16)
-                                 | ((uint32_t)header[4] << 8)
-                                 | header[5];
-        CHECK(crypto_open(header[0], header[1], changed_counter, cipher, header[6],
-                          tag, output, &output_len) != CRYPTO_OK);
-        flip_bit(header, bit);
+static void expect_packet(const packet_message_t *packet, crypto_status_t expected)
+{
+    uint8_t output[sizeof packet_message];
+    uint8_t output_len = 0;
+    crypto_status_t status = crypto_open_message(packet, output, &output_len);
+    CHECK(status == expected);
+    if (status == CRYPTO_OK) {
+        CHECK(output_len == sizeof packet_message);
+        CHECK(memcmp(output, packet_message, output_len) == 0);
+    } else {
+        CHECK(output_len == 0);
     }
-    CHECK(crypto_open(type, sender_id, counter, cipher, sizeof message,
-                      tag, output, &output_len) == CRYPTO_OK);
-    CHECK(output_len == sizeof message && memcmp(output, message, sizeof message) == 0);
-    puts("PASS LoRa packet header (56 single-bit changes rejected)");
+}
+
+static void test_packet_tampering(void)
+{
+    packet_message_t previous, packet;
+    use_packet_key(CRYPTO_ROLE_INITIATOR);
+    CHECK(crypto_seal_message(packet_message, sizeof packet_message, &previous) == CRYPTO_OK);
+    CHECK(crypto_seal_message(packet_message, sizeof packet_message, &packet) == CRYPTO_OK);
+
+    use_packet_key(CRYPTO_ROLE_RESPONDER);
+    expect_packet(&previous, CRYPTO_OK);
+    uint8_t header[CRYPTO_AAD_DATA_LEN] = {
+        PACKET_TYPE_MESSAGE, packet.id, 0, 0, 0, 2, packet.ciphertext_length
+    };
+    struct { uint8_t *bytes; size_t size; } fields[] = {
+        {header, sizeof header},
+        {packet.ciphertext, sizeof packet.ciphertext},
+        {packet.tag, sizeof packet.tag},
+    };
+    for (size_t field = 0; field < sizeof fields / sizeof fields[0]; ++field) {
+        for (size_t bit = 0; bit < fields[field].size * 8; ++bit) {
+            flip_bit(fields[field].bytes, bit);
+            uint32_t counter = ((uint32_t)header[2] << 24)
+                             | ((uint32_t)header[3] << 16)
+                             | ((uint32_t)header[4] << 8)
+                             | header[5];
+            uint8_t output[sizeof packet_message];
+            uint8_t output_len = 0;
+            memset(output, 0xa5, sizeof output);
+            crypto_status_t status = crypto_open(header[0], header[1], counter,
+                                                 packet.ciphertext, header[6], packet.tag,
+                                                 output, &output_len);
+            CHECK(status != CRYPTO_OK && output_len == 0);
+            for (size_t i = 0; i < sizeof output; ++i) {
+                uint8_t expected = status == CRYPTO_ERR_AUTH && i < header[6] ? 0 : 0xa5;
+                CHECK(output[i] == expected);
+            }
+            CHECK(crypto_is_ready() && crypto_get_tx_counter() == 1);
+            expect_packet(&previous, CRYPTO_ERR_REPLAY);
+            flip_bit(fields[field].bytes, bit);
+        }
+    }
+    expect_packet(&packet, CRYPTO_OK);
+    puts("PASS FR-04 / T-07 (440 single-bit changes rejected)");
+}
+
+static void test_replay_window(void)
+{
+    packet_message_t older, current, next;
+    use_packet_key(CRYPTO_ROLE_INITIATOR);
+    CHECK(crypto_seal_message(packet_message, sizeof packet_message, &older) == CRYPTO_OK);
+    for (unsigned i = 0; i < CRYPTO_REPLAY_WINDOW_SIZE; ++i)
+        CHECK(crypto_seal_message(packet_message, sizeof packet_message, &current) == CRYPTO_OK);
+    CHECK(crypto_seal_message(packet_message, sizeof packet_message, &next) == CRYPTO_OK);
+
+    use_packet_key(CRYPTO_ROLE_RESPONDER);
+    expect_packet(&current, CRYPTO_OK);
+    expect_packet(&current, CRYPTO_ERR_REPLAY);
+    expect_packet(&older, CRYPTO_ERR_REPLAY);
+
+    packet_message_t forged = next;
+    forged.counter = next.counter + CRYPTO_REPLAY_WINDOW_SIZE;
+    expect_packet(&forged, CRYPTO_ERR_AUTH);
+    expect_packet(&current, CRYPTO_ERR_REPLAY);
+    expect_packet(&next, CRYPTO_OK);
+    expect_packet(&next, CRYPTO_ERR_REPLAY);
+    puts("PASS FR-05 and FR-12 / T-08 (replay and unauthenticated counter advance)");
+}
+
+static void test_packet_nonces(void)
+{
+    enum { packets_per_role = 1000 };
+    const uint8_t roles[] = {CRYPTO_ROLE_INITIATOR, CRYPTO_ROLE_RESPONDER};
+    uint8_t nonces[2 * packets_per_role][12];
+    uint8_t initiator_ciphertext[packets_per_role][sizeof packet_message];
+    size_t count = 0;
+
+    for (size_t r = 0; r < sizeof roles; ++r) {
+        use_packet_key(roles[r]);
+        for (uint32_t counter = 1; counter <= packets_per_role; ++counter) {
+            packet_message_t packet;
+            CHECK(crypto_seal_message(packet_message, sizeof packet_message, &packet) == CRYPTO_OK);
+            CHECK(packet.counter == counter && packet.id == roles[r]);
+            CHECK(packet.ciphertext_length == sizeof packet_message);
+            uint8_t header[CRYPTO_AAD_DATA_LEN] = {
+                PACKET_TYPE_MESSAGE, packet.id, 0, 0, (uint8_t)(counter >> 8),
+                (uint8_t)counter, packet.ciphertext_length
+            };
+            aes_gcm_build_iv(packet.id, counter, nonces[count]);
+            for (size_t i = 0; i < count; ++i)
+                CHECK(memcmp(nonces[i], nonces[count], sizeof nonces[0]) != 0);
+            uint8_t ciphertext[sizeof packet_message], tag[CRYPTO_MESSAGE_TAG_SIZE];
+            CHECK(aes_gcm_encrypt(packet_key, nonces[count], header, sizeof header,
+                                  packet_message, sizeof packet_message, ciphertext, tag) == AES_GCM_OK);
+            CHECK(memcmp(packet.ciphertext, ciphertext, sizeof ciphertext) == 0);
+            CHECK(memcmp(packet.tag, tag, sizeof tag) == 0);
+            if (r == 0)
+                memcpy(initiator_ciphertext[counter - 1], packet.ciphertext, sizeof ciphertext);
+            else
+                CHECK(memcmp(initiator_ciphertext[counter - 1], packet.ciphertext, sizeof ciphertext) != 0);
+            ++count;
+        }
+    }
+    puts("PASS FR-10 / T-09 (2,000 unique nonces across both roles)");
+}
+
+static void test_rekey_limit(void)
+{
+    enum { message_limit = 65536 };
+    const uint8_t new_key[CRYPTO_KEY_SIZE] = {0x59};
+    packet_message_t packet;
+    use_packet_key(CRYPTO_ROLE_INITIATOR);
+
+    for (uint32_t counter = 1; counter <= message_limit; ++counter) {
+        CHECK(crypto_seal_message(packet_message, sizeof packet_message, &packet) == CRYPTO_OK);
+        CHECK(packet.counter == counter);
+    }
+    CHECK(crypto_get_tx_counter() == message_limit + 1);
+    CHECK(crypto_seal_message(packet_message, sizeof packet_message, &packet) == CRYPTO_ERR_REKEY);
+    CHECK(crypto_get_tx_counter() == message_limit + 1);
+    CHECK(crypto_set_key(new_key, CRYPTO_ROLE_INITIATOR) == CRYPTO_OK);
+    CHECK(crypto_seal_message(packet_message, sizeof packet_message, &packet) == CRYPTO_OK);
+    CHECK(packet.counter == 1 && crypto_get_tx_counter() == 2);
+    puts("PASS FR-13 (65,536 seals, hard stop, counter restart with a new key)");
 }
 
 static void test_key_exchange(void)
@@ -217,7 +331,7 @@ static void test_key_exchange(void)
     puts("PASS key confirmation (256 single-bit tag changes rejected)");
 }
 
-/* The only replacement in this executable is the hardware entropy provider. */
+/* Supply deterministic hardware entropy and capture session radio output. */
 static uint8_t entropy_init_status;
 static uint8_t entropy_fill_status;
 static unsigned entropy_reads;
@@ -276,13 +390,92 @@ static void test_random_generator(void)
     puts("PASS RNG (256 distinct 32-byte outputs, startup and reseed failures)");
 }
 
+uint32_t get_time_ms(void)
+{
+    return 0;
+}
+
+static uint8_t local_public[CRYPTO_PUBLIC_KEY_SIZE];
+
+int radio_send_pubkey(const uint8_t pub[CRYPTO_PUBLIC_KEY_SIZE])
+{
+    memcpy(local_public, pub, sizeof local_public);
+    return 0;
+}
+
+int radio_send_confirm(const uint8_t tag[CRYPTO_CONFIRM_TAG_SIZE])
+{
+    (void)tag;
+    return 0;
+}
+
+static void test_wrong_psks(void)
+{
+    uint8_t psk[16] = {0x34};
+    uint8_t peer_private[32] = {0x71};
+    uint8_t peer_public[32], shared[32];
+    uint8_t correct_key[16], candidate_key[16], tag[16];
+
+    CHECK(x25519_base_point_mult(peer_public, peer_private) == 0);
+    session_init(1);
+    CHECK(session_state() == SESSION_NO_SESSION && !crypto_is_ready());
+    CHECK(session_start(psk) == SESSION_OK);
+    CHECK(memcmp(local_public, peer_public, sizeof local_public) != 0);
+    CHECK(x25519_multscalar(shared, peer_private, local_public) == 0);
+    kdf_session_key(psk, shared, correct_key);
+
+    bool peer_is_initiator = memcmp(peer_public, local_public, sizeof peer_public) < 0;
+    const uint8_t *initiator = peer_is_initiator ? peer_public : local_public;
+    const uint8_t *responder = peer_is_initiator ? local_public : peer_public;
+    uint8_t peer_role = peer_is_initiator ? CRYPTO_ROLE_INITIATOR : CRYPTO_ROLE_RESPONDER;
+
+    session_on_peer_pubkey(peer_public);
+    for (size_t bit = 0; bit < 20; ++bit) {
+        flip_bit(psk, bit);
+        kdf_session_key(psk, shared, candidate_key);
+        flip_bit(psk, bit);
+        CHECK(confirm_make(candidate_key, peer_role, initiator, responder, tag) == 0);
+        CHECK(confirm_check(correct_key, peer_role, initiator, responder, tag) != 0);
+        session_on_peer_confirm(tag);
+        CHECK(!crypto_is_ready() && session_state() == SESSION_KEY_EXCHANGE);
+    }
+    CHECK(confirm_make(correct_key, peer_role, initiator, responder, tag) == 0);
+    session_on_peer_confirm(tag);
+    CHECK(crypto_is_ready() && session_state() == SESSION_SECURE);
+    puts("PASS FR-09 / T-06 (20 wrong PSKs rejected before key installation)");
+}
+
+static void test_psk_reseed(void)
+{
+    uint8_t psk[16] = {0x34};
+    uint8_t output[3][32];
+
+    for (size_t i = 0; i < 3; ++i) {
+        /* Reproduce the full entropy transcript for each PSK. */
+        entropy_reads = 0;
+        CHECK(rng_init() == RNG_OK);
+        CHECK(rng_reseed_with(psk, sizeof psk) == RNG_OK);
+        CHECK(rng_bytes(output[i], sizeof output[i]) == RNG_OK);
+        flip_bit(psk, 0);
+    }
+    CHECK(memcmp(output[0], output[1], sizeof output[0]) != 0);
+    CHECK(memcmp(output[0], output[2], sizeof output[0]) == 0);
+    puts("PASS report section 4.7 (PSK influence with controlled entropy)");
+}
+
 int main(void)
 {
     test_aes();
     for (size_t i = 0; i < sizeof gcm_vectors / sizeof gcm_vectors[0]; ++i)
         test_gcm(&gcm_vectors[i], i + 1);
-    test_packet_header();
+    test_packet_tampering();
+    test_replay_window();
+    test_packet_nonces();
+    test_rekey_limit();
     test_key_exchange();
     test_random_generator();
+    entropy_fill_status = JITTER_OK;
+    test_wrong_psks();
+    test_psk_reseed();
     return EXIT_SUCCESS;
 }
